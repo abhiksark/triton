@@ -357,12 +357,97 @@ class HIPLauncher(object):
                     self.warp_size, self.arg_annotations, self.kernel_signature, kernel_args)
 
 
+_MIN_BENCHMARK_CACHE_SIZE = 256 * 1024 * 1024
+_BENCHMARK_LLC_MULTIPLIER = 4
+_INFINITY_CACHE_FALLBACK_ARCHS = frozenset({"gfx942", "gfx950"})
+_INFINITY_CACHE_FALLBACK_SIZE = 256 * 1024 * 1024
+_KFD_TOPOLOGY_NODES = Path("/sys/class/kfd/kfd/topology/nodes")
+
+
+def _read_kfd_int_properties(path: Path) -> dict[str, int]:
+    props: dict[str, int] = {}
+    try:
+        text = path.read_text()
+    except OSError:
+        return props
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            props[parts[0]] = int(parts[1])
+    return props
+
+
+def _query_kfd_llc_size(pci_domain_id: int, pci_bus_id: int, pci_device_id: int,
+                        topology_root: Path = _KFD_TOPOLOGY_NODES) -> int:
+    """Return the device's last-level data cache size in bytes from KFD sysfs, or 0 if unavailable."""
+    if not topology_root.is_dir():
+        return 0
+    # KFD encodes location_id as PCI BDF: (bus << 8) | (device << 3) | function.
+    target_bdf = (pci_bus_id << 8) | (pci_device_id << 3)
+    try:
+        nodes = sorted(topology_root.iterdir())
+    except OSError:
+        return 0
+    for node in nodes:
+        try:
+            gpu_id_path = node / "gpu_id"
+            if not gpu_id_path.is_file():
+                continue
+            gpu_id = gpu_id_path.read_text().strip()
+        except OSError:
+            continue
+        if not gpu_id or gpu_id == "0":
+            continue
+        node_props = _read_kfd_int_properties(node / "properties")
+        if node_props.get("domain") != pci_domain_id:
+            continue
+        if (node_props.get("location_id", -1) & ~0x7) != target_bdf:
+            continue
+        caches_dir = node / "caches"
+        if not caches_dir.is_dir():
+            continue
+        bytes_by_level: dict[int, int] = {}
+        try:
+            cache_entries = list(caches_dir.iterdir())
+        except OSError:
+            continue
+        for cache_dir in cache_entries:
+            cprops = _read_kfd_int_properties(cache_dir / "properties")
+            # HsaCacheType bit 0 indicates a data cache; KFD reports size in KiB.
+            if (cprops.get("type", 0) & 0x1) and cprops.get("size", 0) > 0:
+                level = cprops.get("level", 0)
+                bytes_by_level[level] = bytes_by_level.get(level, 0) + cprops["size"] * 1024
+        if bytes_by_level:
+            return bytes_by_level[max(bytes_by_level)]
+    return 0
+
+
+def _compute_benchmark_cache_size(device_properties: dict, topology_root: Path = _KFD_TOPOLOGY_NODES) -> int:
+    llc_size = 0
+    if all(k in device_properties for k in ("pci_domain_id", "pci_bus_id", "pci_device_id")):
+        llc_size = _query_kfd_llc_size(
+            device_properties["pci_domain_id"],
+            device_properties["pci_bus_id"],
+            device_properties["pci_device_id"],
+            topology_root=topology_root,
+        )
+    if llc_size <= 0:
+        base_arch = device_properties.get("arch", "").split(":")[0]
+        if base_arch in _INFINITY_CACHE_FALLBACK_ARCHS:
+            llc_size = _INFINITY_CACHE_FALLBACK_SIZE
+        else:
+            llc_size = device_properties.get("l2_cache_size", 0)
+    return max(_MIN_BENCHMARK_CACHE_SIZE, _BENCHMARK_LLC_MULTIPLIER * llc_size)
+
+
 class HIPDriver(GPUDriver):
 
     def __init__(self):
         super().__init__()
         self.utils = HIPUtils()
         self.launcher_cls = HIPLauncher
+        self._benchmark_cache_sizes = {}
+        self._clear_cache_sinks = {}
 
     def get_device_interface(self):
         import torch
@@ -404,12 +489,58 @@ class HIPDriver(GPUDriver):
         from triton.testing import do_bench
         return do_bench
 
+    def _get_benchmark_cache_size(self, device: int) -> int:
+        cache_sizes = getattr(self, "_benchmark_cache_sizes", None)
+        if cache_sizes is None:
+            cache_sizes = {}
+            self._benchmark_cache_sizes = cache_sizes
+        size = cache_sizes.get(device)
+        if size is None:
+            props = self.utils.get_device_properties(device)
+            size = _compute_benchmark_cache_size(props)
+            cache_sizes[device] = size
+        return size
+
+    def _get_clear_cache_sink(self, device, dtype):
+        import torch
+        from triton._compile_warmup import is_compile_warmup
+
+        if is_compile_warmup():
+            return torch.empty((), dtype=dtype, device=device)
+        sinks = getattr(self, "_clear_cache_sinks", None)
+        if sinks is None:
+            sinks = {}
+            self._clear_cache_sinks = sinks
+        key = (device, dtype)
+        sink = sinks.get(key)
+        if sink is None or sink.is_meta:
+            sink = torch.empty((), dtype=dtype, device=device)
+            sinks[key] = sink
+        return sink
+
     def get_empty_cache_for_benchmark(self):
         import torch
 
-        # It's the same as the Nvidia backend.
-        cache_size = 256 * 1024 * 1024
-        return torch.empty(int(cache_size // 4), dtype=torch.int, device='cuda')
+        # Size the flush buffer to at least 4x the device's last-level cache
+        # (e.g. 1 GiB for MI300X/MI355X's 256 MiB Infinity Cache) so set-associative
+        # LLC ways are fully evicted. Pre-allocate the reduction sink outside
+        # any HIPGraph capture region.
+        device = self.get_current_device()
+        cache_size = self._get_benchmark_cache_size(device)
+        torch_device = self.get_active_torch_device()
+        self._get_clear_cache_sink(torch_device, torch.int32)
+        return torch.empty(cache_size // 4, dtype=torch.int, device=torch_device)
 
     def clear_cache(self, cache):
-        cache.zero_()
+        if cache.numel() == 0:
+            return
+        import torch
+
+        # Flush with a read reduction rather than cache.zero_(): writing leaves
+        # up to 256 MiB of dirty lines in Infinity Cache whose HBM write-backs
+        # are timed inside the next kernel.
+        out_dtype = torch.float32 if cache.is_floating_point() else torch.int32
+        sink = self._get_clear_cache_sink(cache.device, out_dtype)
+        flat = cache.view(-1) if cache.is_contiguous() else cache.reshape(-1)
+        with torch.no_grad():
+            torch.sum(flat, dim=0, dtype=out_dtype, out=sink)

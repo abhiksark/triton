@@ -600,3 +600,97 @@ def test_wrap_tensordesc_is_noop_without_tensordesc():
 
     wrapped = wrap_handle_tensordesc_impl(launcher, {0: "i32", 1: ("i64", "constexpr")}, None, lambda *_: [])
     assert wrapped is launcher
+
+
+def _write_kfd_node(root: Path, index: int, *, gpu_id: int, domain: int, bus: int, dev: int, fn: int = 0,
+                    caches: list[tuple[int, int, int]]) -> None:
+    node = root / str(index)
+    node.mkdir(parents=True)
+    (node / "gpu_id").write_text(f"{gpu_id}\n")
+    location_id = (bus << 8) | (dev << 3) | fn
+    (node / "properties").write_text(f"domain {domain}\nlocation_id {location_id}\n")
+    for cache_idx, (level, size_kib, cache_type) in enumerate(caches):
+        cdir = node / "caches" / str(cache_idx)
+        cdir.mkdir(parents=True)
+        (cdir / "properties").write_text(f"level {level}\nsize {size_kib}\ntype {cache_type}\n"
+                                         "sibling_map 1,0,0,0\n")
+
+
+def test_amd_benchmark_cache_size_queries_kfd_infinity_cache_and_fallbacks(tmp_path):
+    amd_driver = pytest.importorskip("triton.backends.amd.driver")
+
+    # CPU-only KFD node (gpu_id == 0) and a different GPU on bus 117 must be skipped
+    # when HIP_VISIBLE_DEVICES maps logical device 0 to PCI bus 133.
+    _write_kfd_node(tmp_path, 0, gpu_id=0, domain=0, bus=133, dev=0, caches=[(3, 524288, 9)])
+    _write_kfd_node(tmp_path, 1, gpu_id=17001, domain=0, bus=117, dev=0, caches=[(2, 4096, 9), (3, 32768, 9)])
+    # MI355X (gfx950) node on bus 133: 4 MiB L2 + 256 MiB L3 Infinity Cache, plus instruction cache (type=2).
+    _write_kfd_node(
+        tmp_path,
+        2,
+        gpu_id=17010,
+        domain=0,
+        bus=133,
+        dev=0,
+        caches=[(1, 64, 2), (2, 4096, 9), (3, 262144, 9)],
+    )
+
+    props_mi355x = {
+        "arch": "gfx950:sramecc+:xnack-",
+        "l2_cache_size": 4 * 1024 * 1024,
+        "pci_domain_id": 0,
+        "pci_bus_id": 133,
+        "pci_device_id": 0,
+    }
+    assert amd_driver._compute_benchmark_cache_size(props_mi355x, topology_root=tmp_path) == 1024 * 1024 * 1024
+
+    # CPX-like node on bus 117 (32 MiB L3) clamps up to the 256 MiB floor.
+    props_cpx = {**props_mi355x, "pci_bus_id": 117}
+    assert amd_driver._compute_benchmark_cache_size(props_cpx, topology_root=tmp_path) == 256 * 1024 * 1024
+
+    # Multi-entry L3 (e.g. 4 x 32 MiB = 128 MiB) sums data entries at the highest cache level -> 512 MiB flush.
+    _write_kfd_node(tmp_path, 3, gpu_id=17020, domain=0, bus=149, dev=0, caches=[(2, 4096, 9)] + [(3, 32768, 9)] * 4)
+    props_128m = {**props_mi355x, "pci_bus_id": 149}
+    assert amd_driver._compute_benchmark_cache_size(props_128m, topology_root=tmp_path) == 512 * 1024 * 1024
+
+    # Fallback when KFD sysfs is absent: gfx942/gfx950 default to 4 * 256 MiB = 1 GiB;
+    # non-Infinity-Cache targets fall back to max(256 MiB, 4 * l2_cache_size).
+    missing_root = tmp_path / "missing"
+    assert amd_driver._compute_benchmark_cache_size(props_mi355x, topology_root=missing_root) == 1024 * 1024 * 1024
+    props_gfx90a = {"arch": "gfx90a:sramecc+:xnack-", "l2_cache_size": 8 * 1024 * 1024}
+    assert amd_driver._compute_benchmark_cache_size(props_gfx90a, topology_root=missing_root) == 256 * 1024 * 1024
+
+
+def test_amd_clear_cache_reads_without_dirtying_buffer(device):
+    amd_driver = pytest.importorskip("triton.backends.amd.driver")
+
+    drv = amd_driver.HIPDriver.__new__(amd_driver.HIPDriver)
+    prop_calls = []
+
+    def fake_props(dev):
+        prop_calls.append(dev)
+        return {"arch": "gfx950:sramecc+:xnack-", "l2_cache_size": 4 * 1024 * 1024}
+
+    drv.utils = SimpleNamespace(get_device_properties=fake_props)
+    drv.get_current_device = lambda: 0
+    drv.get_active_torch_device = lambda: torch.device(device)
+
+    # Override cached size to keep unit test allocation small while testing caching + read flush.
+    assert drv._get_benchmark_cache_size(0) == 1024 * 1024 * 1024
+    assert drv._get_benchmark_cache_size(0) == 1024 * 1024 * 1024
+    assert prop_calls == [0]
+
+    drv._benchmark_cache_sizes[0] = 4 * 1024 * 1024
+    cache = drv.get_empty_cache_for_benchmark()
+    assert cache.dtype == torch.int32
+    assert cache.nbytes == 4 * 1024 * 1024
+
+    cache.fill_(7)
+    drv.clear_cache(cache)
+    torch.cuda.synchronize()
+    # Read-based flush must not overwrite cache lines with zeros, and must reuse its scalar sink.
+    assert int(cache[0].item()) == 7
+    sink = drv._clear_cache_sinks[(cache.device, torch.int32)]
+    assert int(sink.item()) == 7 * cache.numel()
+
+    drv.clear_cache(cache[:0])
+    assert drv._clear_cache_sinks[(cache.device, torch.int32)] is sink
