@@ -1358,19 +1358,51 @@ def _fused_comm_writes_issued():
     pass
 
 
+_HIP_PEER_ACCESS_ENABLED: set[tuple[int, int]] = set()
+
+
+def _enable_hip_peer_access(src_device: int, peer_devices: list[int]) -> None:
+    if not is_hip():
+        return
+    import ctypes
+    hip = ctypes.CDLL("libamdhip64.so")
+    hip.hipDeviceEnablePeerAccess.argtypes = [ctypes.c_int, ctypes.c_uint]
+    hip.hipDeviceEnablePeerAccess.restype = ctypes.c_int
+    hip.hipGetLastError.argtypes = []
+    hip.hipGetLastError.restype = ctypes.c_int
+    prev_device = torch.cuda.current_device()
+    torch.cuda.set_device(src_device)
+    try:
+        for peer in peer_devices:
+            if peer == src_device or (src_device, peer) in _HIP_PEER_ACCESS_ENABLED:
+                continue
+            # 0 = hipSuccess, 704 = hipErrorPeerAccessAlreadyEnabled
+            rc = hip.hipDeviceEnablePeerAccess(peer, 0)
+            if rc == 704:
+                hip.hipGetLastError()
+            elif rc != 0:
+                hip.hipGetLastError()
+                pytest.skip(f"hipDeviceEnablePeerAccess({src_device} -> {peer}) failed with rc={rc}")
+            _HIP_PEER_ACCESS_ENABLED.add((src_device, peer))
+    finally:
+        torch.cuda.set_device(prev_device)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("n_peers", [1, 2])
+@pytest.mark.parametrize("n_peers", [1, 2, 4, 8])
 @pytest.mark.parametrize("ragged", [False, True])
 @pytest.mark.parametrize("is_persistent", [False, True])
 def test_fused_comm_no_local_output(dtype, n_peers, ragged, is_persistent):
-    if not is_cuda() or torch.cuda.device_count() < n_peers:
-        pytest.skip("Requires CUDA devices for all communication peers")
-    if is_persistent and torch.cuda.get_device_capability()[0] < 9:
-        pytest.skip("Persistent matmul requires compute capability >= 9")
+    if not torch.cuda.is_available() or torch.cuda.device_count() < n_peers:
+        pytest.skip("Requires GPU devices for all communication peers")
+    if is_persistent and (not is_cuda() or torch.cuda.get_device_capability()[0] < 9):
+        pytest.skip("Persistent matmul requires CUDA compute capability >= 9")
     device = torch.cuda.current_device()
     peer_devices = [(device + peer) % torch.cuda.device_count() for peer in range(n_peers)]
-    if n_peers > 1 and not torch.cuda.can_device_access_peer(*peer_devices):
-        pytest.skip("Requires CUDA peer access")
+    for peer in peer_devices[1:]:
+        if not torch.cuda.can_device_access_peer(device, peer):
+            pytest.skip(f"Requires peer access from device {device} to {peer}")
+    _enable_hip_peer_access(device, peer_devices)
     a = torch.randn((1024, 128), device=device, dtype=dtype)
     b = torch.randn((2, 128, 256) if ragged else (128, 256), device=device, dtype=dtype)
     metadata = make_ragged_tensor_metadata(
@@ -1378,8 +1410,9 @@ def test_fused_comm_no_local_output(dtype, n_peers, ragged, is_persistent):
     scatter = torch.arange(1023, -1, -1, device=device, dtype=torch.int32) if ragged else None
     destinations = [torch.empty((1024 // n_peers, 256), device=peer, dtype=dtype) for peer in peer_devices]
     if n_peers > 1:
-        destinations[1].copy_(destinations[0])
-        torch.cuda.synchronize(peer_devices[1])
+        for peer_idx in range(1, n_peers):
+            destinations[peer_idx].copy_(destinations[0])
+            torch.cuda.synchronize(peer_devices[peer_idx])
     handles = torch.tensor([d.data_ptr() for d in destinations], device=device, dtype=torch.uint64)
     comm = FusedComm(handles, Closure(_fused_comm_map_dst, (1024 // n_peers,)),
                      Closure(_fused_comm_writes_issued, ()))

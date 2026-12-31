@@ -322,7 +322,7 @@ def _run_expert_sharding(rank, world_size, *, n_tokens, d_model, n_expts_tot, n_
     triton.testing.assert_close(y_global_ref, y_global_tri)
 
 
-@pytest.mark.parametrize("distributed_launcher", [2, 4], indirect=True)
+@pytest.mark.parametrize("distributed_launcher", [2, 4, 8], indirect=True)
 @pytest.mark.parametrize("n_tokens", [16, 128, 4096])
 @pytest.mark.parametrize("d_model, n_expts_tot, n_expts_act", [(16, 4, 4), (5760, 128, 4)])
 @pytest.mark.parametrize("affinity_mode", ["uniform", "random"])
