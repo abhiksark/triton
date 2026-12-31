@@ -2830,3 +2830,107 @@ tt.func @equal_large_footprints(%cond: i1) {
   tt.return
 }
 }
+
+// -----
+
+#rep = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [16], order = [0]}>
+#nonrep = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+
+module attributes {"ttg.num-warps" = 16 : i32, "ttg.num-ctas" = 1 : i32} {
+// CHECK-LABEL: @replicated_load_inplace_store_raw
+tt.func public @replicated_load_inplace_store_raw(%R: !tt.ptr<f32>) -> tensor<32xf32, #rep> {
+  %cst = arith.constant dense<1.000000e+00> : tensor<32xf32, #rep>
+  %offs = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #rep>
+  %base = tt.splat %R : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #rep>
+  %ptr = tt.addptr %base, %offs : tensor<32x!tt.ptr<f32>, #rep>, tensor<32xi32, #rep>
+  // CHECK: tt.load
+  // CHECK-NEXT: arith.addf
+  // CHECK-NEXT: ttg.barrier global_read
+  // CHECK-NEXT: tt.store
+  %v = tt.load %ptr : tensor<32x!tt.ptr<f32>, #rep>
+  %w = arith.addf %v, %cst : tensor<32xf32, #rep>
+  tt.store %ptr, %w : tensor<32x!tt.ptr<f32>, #rep>
+  tt.return %w : tensor<32xf32, #rep>
+}
+
+// CHECK-LABEL: @replicated_load_inplace_store_war
+tt.func public @replicated_load_inplace_store_war(%R: !tt.ptr<f32>) -> tensor<32xf32, #rep> {
+  %zero = arith.constant dense<0.000000e+00> : tensor<32xf32, #rep>
+  %offs = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #rep>
+  %base = tt.splat %R : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #rep>
+  %ptr = tt.addptr %base, %offs : tensor<32x!tt.ptr<f32>, #rep>, tensor<32xi32, #rep>
+  // CHECK: tt.load
+  // CHECK-NEXT: ttg.barrier global_read
+  // CHECK-NEXT: tt.store
+  %v = tt.load %ptr : tensor<32x!tt.ptr<f32>, #rep>
+  tt.store %ptr, %zero : tensor<32x!tt.ptr<f32>, #rep>
+  tt.return %v : tensor<32xf32, #rep>
+}
+
+// CHECK-LABEL: @replicated_load_distinct_store_no_barrier
+tt.func public @replicated_load_distinct_store_no_barrier(%R: !tt.ptr<f32>, %S: !tt.ptr<f32>) -> tensor<32xf32, #rep> {
+  %offs = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #rep>
+  %r_base = tt.splat %R : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #rep>
+  %s_base = tt.splat %S : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #rep>
+  %r_ptr = tt.addptr %r_base, %offs : tensor<32x!tt.ptr<f32>, #rep>, tensor<32xi32, #rep>
+  %s_ptr = tt.addptr %s_base, %offs : tensor<32x!tt.ptr<f32>, #rep>, tensor<32xi32, #rep>
+  // CHECK: tt.load
+  // CHECK-NOT: ttg.barrier
+  // CHECK-NEXT: tt.store
+  %v = tt.load %r_ptr : tensor<32x!tt.ptr<f32>, #rep>
+  tt.store %s_ptr, %v : tensor<32x!tt.ptr<f32>, #rep>
+  tt.return %v : tensor<32xf32, #rep>
+}
+
+// CHECK-LABEL: @replicated_load_inplace_merges_local_barrier
+tt.func public @replicated_load_inplace_merges_local_barrier(%R: !tt.ptr<f32>) -> tensor<32xf32, #rep> {
+  %zero = arith.constant dense<0.000000e+00> : tensor<32xf32, #rep>
+  %offs = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #rep>
+  %base = tt.splat %R : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #rep>
+  %ptr = tt.addptr %base, %offs : tensor<32x!tt.ptr<f32>, #rep>, tensor<32xi32, #rep>
+  // CHECK: tt.load
+  // CHECK-NEXT: ttg.barrier local|global_read
+  // CHECK-NOT: ttg.barrier
+  // CHECK-NEXT: tt.store
+  %v = tt.load %ptr : tensor<32x!tt.ptr<f32>, #rep>
+  ttg.barrier local
+  tt.store %ptr, %zero : tensor<32x!tt.ptr<f32>, #rep>
+  tt.return %v : tensor<32xf32, #rep>
+}
+
+// CHECK-LABEL: @replicated_load_inplace_in_if
+tt.func public @replicated_load_inplace_in_if(%R: !tt.ptr<f32>, %cond: i1) -> tensor<32xf32, #rep> {
+  %zero = arith.constant dense<0.000000e+00> : tensor<32xf32, #rep>
+  %offs = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #rep>
+  %base = tt.splat %R : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #rep>
+  %ptr = tt.addptr %base, %offs : tensor<32x!tt.ptr<f32>, #rep>, tensor<32xi32, #rep>
+  // CHECK: tt.load
+  %v = tt.load %ptr : tensor<32x!tt.ptr<f32>, #rep>
+  scf.if %cond {
+    // CHECK: ttg.barrier global_read
+    // CHECK-NEXT: tt.store
+    tt.store %ptr, %zero : tensor<32x!tt.ptr<f32>, #rep>
+  }
+  tt.return %v : tensor<32xf32, #rep>
+}
+}
+
+// -----
+
+#nonrep = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [16], order = [0]}>
+
+module attributes {"ttg.num-warps" = 16 : i32, "ttg.num-ctas" = 1 : i32} {
+// CHECK-LABEL: @non_replicated_load_inplace_store_no_barrier
+tt.func public @non_replicated_load_inplace_store_no_barrier(%R: !tt.ptr<f32>) -> tensor<512xf32, #nonrep> {
+  %zero = arith.constant dense<0.000000e+00> : tensor<512xf32, #nonrep>
+  %offs = tt.make_range {end = 512 : i32, start = 0 : i32} : tensor<512xi32, #nonrep>
+  %base = tt.splat %R : !tt.ptr<f32> -> tensor<512x!tt.ptr<f32>, #nonrep>
+  %ptr = tt.addptr %base, %offs : tensor<512x!tt.ptr<f32>, #nonrep>, tensor<512xi32, #nonrep>
+  // CHECK: tt.load
+  // CHECK-NOT: ttg.barrier
+  // CHECK-NEXT: tt.store
+  %v = tt.load %ptr : tensor<512x!tt.ptr<f32>, #nonrep>
+  tt.store %ptr, %zero : tensor<512x!tt.ptr<f32>, #nonrep>
+  tt.return %v : tensor<512xf32, #nonrep>
+}
+}

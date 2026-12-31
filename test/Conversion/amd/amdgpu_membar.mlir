@@ -1060,3 +1060,63 @@ tt.func @completion_scope_retained_ttg_wait(%ptr: !tt.ptr<f32>, %bias: !tt.ptr<f
   tt.return %result : tensor<512xf32, #cross>
 }
 }
+
+
+// -----
+
+#rep = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [16], order = [0]}>
+module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 64 : i32, "ttg.num-ctas" = 1 : i32} {
+// CHECK-LABEL: @replicated_buffer_load_inplace_store_raw
+tt.func public @replicated_buffer_load_inplace_store_raw(%R: !tt.ptr<f32>) -> tensor<256xf32, #rep> {
+  %cst = arith.constant dense<1.000000e+00> : tensor<256xf32, #rep>
+  %offs = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #rep>
+  // CHECK: amdg.buffer_load
+  // CHECK-NEXT: arith.addf
+  // CHECK-NEXT: ttg.barrier global_read
+  // CHECK-NEXT: amdg.buffer_store
+  %v = amdg.buffer_load %R[%offs] : !tt.ptr<f32> -> tensor<256xf32, #rep>
+  %w = arith.addf %v, %cst : tensor<256xf32, #rep>
+  amdg.buffer_store %w, %R[%offs] : !tt.ptr<f32> -> tensor<256xf32, #rep>
+  tt.return %w : tensor<256xf32, #rep>
+}
+
+// CHECK-LABEL: @replicated_buffer_load_inplace_store_war
+tt.func public @replicated_buffer_load_inplace_store_war(%R: !tt.ptr<f32>) -> tensor<256xf32, #rep> {
+  %zero = arith.constant dense<0.000000e+00> : tensor<256xf32, #rep>
+  %offs = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #rep>
+  // CHECK: amdg.buffer_load
+  // CHECK-NEXT: ttg.barrier global_read
+  // CHECK-NEXT: amdg.buffer_store
+  %v = amdg.buffer_load %R[%offs] : !tt.ptr<f32> -> tensor<256xf32, #rep>
+  amdg.buffer_store %zero, %R[%offs] : !tt.ptr<f32> -> tensor<256xf32, #rep>
+  tt.return %v : tensor<256xf32, #rep>
+}
+
+// CHECK-LABEL: @replicated_buffer_load_distinct_store_no_barrier
+tt.func public @replicated_buffer_load_distinct_store_no_barrier(%R: !tt.ptr<f32>, %S: !tt.ptr<f32>) -> tensor<256xf32, #rep> {
+  %offs = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #rep>
+  // CHECK: amdg.buffer_load
+  // CHECK-NOT: ttg.barrier
+  // CHECK-NEXT: amdg.buffer_store
+  %v = amdg.buffer_load %R[%offs] : !tt.ptr<f32> -> tensor<256xf32, #rep>
+  amdg.buffer_store %v, %S[%offs] : !tt.ptr<f32> -> tensor<256xf32, #rep>
+  tt.return %v : tensor<256xf32, #rep>
+}
+}
+
+// -----
+
+#full = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32, "ttg.num-ctas" = 1 : i32} {
+// CHECK-LABEL: @non_replicated_buffer_load_inplace_store_no_barrier
+tt.func public @non_replicated_buffer_load_inplace_store_no_barrier(%R: !tt.ptr<f32>) -> tensor<256xf32, #full> {
+  %zero = arith.constant dense<0.000000e+00> : tensor<256xf32, #full>
+  %offs = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #full>
+  // CHECK: amdg.buffer_load
+  // CHECK-NOT: ttg.barrier
+  // CHECK-NEXT: amdg.buffer_store
+  %v = amdg.buffer_load %R[%offs] : !tt.ptr<f32> -> tensor<256xf32, #full>
+  amdg.buffer_store %zero, %R[%offs] : !tt.ptr<f32> -> tensor<256xf32, #full>
+  tt.return %v : tensor<256xf32, #full>
+}
+}

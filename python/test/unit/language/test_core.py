@@ -9152,3 +9152,57 @@ def test_thread_regions_conditional_poll(abort, num_warps, device, fresh_knobs):
     ptx = compiled.asm["ptx"]
     assert count_ptx_loop_instructions(ptx, "shfl.sync.idx") > 0
     assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)
+
+
+@pytest.mark.parametrize("variant", ["raw_reduce", "war_reduce", "war_broadcast"])
+@pytest.mark.parametrize("num_warps", [4, 8, 16])
+def test_replicated_layout_inplace_race(variant, num_warps, device):
+    rows = 1024
+    # Wave64 uses 256 elements to replicate at 8 and 16 warps; wave32 replicates at 4+.
+    block = 256 if is_hip() else 64
+
+    @triton.jit
+    def raw_reduce(R, OUT, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        offs = row * BLOCK + tl.arange(0, BLOCK)
+        value = tl.load(R + offs) + 1.0
+        tl.store(R + offs, value)
+        tl.store(OUT + row, tl.sum(value, 0))
+
+    @triton.jit
+    def war_reduce(R, OUT, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        offs = row * BLOCK + tl.arange(0, BLOCK)
+        old = tl.load(R + offs)
+        tl.store(R + offs, tl.zeros([BLOCK], dtype=tl.float32))
+        tl.store(OUT + row, tl.sum(old, 0))
+
+    @triton.jit
+    def war_broadcast(R, OUT, BLOCK: tl.constexpr, NUM_WARPS: tl.constexpr):
+        row = tl.program_id(0)
+        offs = row * BLOCK + tl.arange(0, BLOCK)
+        old = tl.load(R + offs)
+        tl.store(R + offs, tl.zeros([BLOCK], dtype=tl.float32))
+        grid2d = tl.broadcast_to(old[:, None], [BLOCK, NUM_WARPS])
+        o_offs = row * (BLOCK * NUM_WARPS) + tl.arange(0, BLOCK)[:, None] * NUM_WARPS + tl.arange(0, NUM_WARPS)[None, :]
+        tl.store(OUT + o_offs, grid2d)
+
+    for _ in range(25):
+        if variant == "raw_reduce":
+            r = torch.zeros((rows, block), device=device, dtype=torch.float32)
+            out = torch.empty((rows, ), device=device, dtype=torch.float32)
+            raw_reduce[(rows, )](r, out, BLOCK=block, num_warps=num_warps)
+            assert torch.equal(r, torch.ones_like(r))
+            assert torch.equal(out, torch.full((rows, ), float(block), device=device, dtype=torch.float32))
+        elif variant == "war_reduce":
+            r = torch.ones((rows, block), device=device, dtype=torch.float32)
+            out = torch.empty((rows, ), device=device, dtype=torch.float32)
+            war_reduce[(rows, )](r, out, BLOCK=block, num_warps=num_warps)
+            assert torch.equal(r, torch.zeros_like(r))
+            assert torch.equal(out, torch.full((rows, ), float(block), device=device, dtype=torch.float32))
+        else:
+            r = torch.ones((rows, block), device=device, dtype=torch.float32)
+            out = torch.empty((rows, block, num_warps), device=device, dtype=torch.float32)
+            war_broadcast[(rows, )](r, out, BLOCK=block, NUM_WARPS=num_warps, num_warps=num_warps)
+            assert torch.equal(r, torch.zeros_like(r))
+            assert torch.equal(out, torch.ones_like(out))

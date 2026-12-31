@@ -19,6 +19,7 @@ enum class SyncKind {
   WaitStore,
   RegionBarrier,
   WarpBarrier,
+  GlobalReadBarrier,
   CTAProxyFence,
   ClusterProxyFence,
   ClusterBarrier,

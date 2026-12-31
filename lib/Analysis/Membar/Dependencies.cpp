@@ -1,7 +1,11 @@
 #include "triton/Analysis/Membar/Dependencies.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Analysis/Membar/TmemModel.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 #include <tuple>
@@ -306,6 +310,256 @@ SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg) {
     if (!eligible.contains(function(node)))
       node.insertionCost = 0;
   discoverTMemExitDemands(cfg, kernel, demands);
+  coalesceDemands(demands);
+  return demands;
+}
+
+namespace {
+
+// Return the base pointer/descriptor for a pure, warp-replicated global read
+// whose result resides in registers (or null if op does not qualify).
+Value getWarpReplicatedGlobalReadPtr(Operation *op) {
+  if (!op || op->getNumResults() != 1 ||
+      op->getParentOfType<gpu::WarpScopeOp>() ||
+      op->hasTrait<OpTrait::GlobalToLocalCopyTrait>() ||
+      isa<AtomicOpInterface>(op))
+    return {};
+
+  auto memEffects = dyn_cast<MemoryEffectOpInterface>(op);
+  if (!memEffects)
+    return {};
+
+  SmallVector<MemoryEffects::EffectInstance> effects;
+  memEffects.getEffects(effects);
+  Value readPtr;
+  for (const auto &effect : effects) {
+    auto *resource = effect.getResource();
+    if (isa<gpu::SharedMemory>(resource))
+      return {};
+    if (isa<GlobalMemory>(resource)) {
+      if (isa<MemoryEffects::Write>(effect.getEffect()))
+        return {};
+      if (isa<MemoryEffects::Read>(effect.getEffect())) {
+        if (!effect.getValue())
+          return {};
+        readPtr = effect.getValue();
+      }
+    }
+  }
+  if (!readPtr)
+    return {};
+
+  Type resultTy = op->getResult(0).getType();
+  if (auto tensorTy = dyn_cast<RankedTensorType>(resultTy)) {
+    auto freeVarMasks = gpu::toLinearLayout(tensorTy).getFreeVariableMasks();
+    auto *ctx = op->getContext();
+    if (freeVarMasks.lookup(StringAttr::get(ctx, "warp")) == 0 &&
+        freeVarMasks.lookup(StringAttr::get(ctx, "lane")) == 0)
+      return {};
+    return readPtr;
+  }
+  // Scalar global loads outside WarpScopeOp execute on every lane/warp.
+  return readPtr;
+}
+
+// Collect pointer/descriptor operands written in global memory. Returns
+// std::nullopt when an operation may write an unknown global address.
+std::optional<SmallVector<Value, 2>> getGlobalWritePtrs(Operation *op) {
+  if (!op)
+    return SmallVector<Value, 2>{};
+  if (isOpaqueCall(op))
+    return std::nullopt;
+  if (isa<PrintOp, AssertOp, GridDependencyLaunchDependentsOp,
+          GridDependencyWaitOp, gpu::GlobalScratchAllocOp, AtomicLoadOp,
+          AtomicPollOp, nvidia_gpu::TensormapFenceproxyAcquireOp>(op))
+    return SmallVector<Value, 2>{};
+  if (op->getName().getStringRef() == "amdg.buffer_atomic_load")
+    return SmallVector<Value, 2>{};
+
+  auto memEffects = dyn_cast<MemoryEffectOpInterface>(op);
+  if (!memEffects)
+    return SmallVector<Value, 2>{};
+
+  SmallVector<MemoryEffects::EffectInstance> effects;
+  memEffects.getEffects(effects);
+  SmallVector<Value, 2> writePtrs;
+  for (const auto &effect : effects) {
+    if (!isa<GlobalMemory>(effect.getResource()) ||
+        !isa<MemoryEffects::Write>(effect.getEffect()))
+      continue;
+    if (!effect.getValue())
+      return std::nullopt;
+    writePtrs.push_back(effect.getValue());
+  }
+  return writePtrs;
+}
+
+// Trace SSA provenance to canonical root values (entry kernel pointer
+// arguments or global scratch allocations). Returns std::nullopt if any
+// contributing root is unknown (may alias anything).
+std::optional<SmallPtrSet<Value, 4>>
+getPointerRoots(Value ptr, FunctionOpInterface rootFn) {
+  SmallPtrSet<Value, 4> roots;
+  SmallVector<Value, 8> worklist{ptr};
+  SmallPtrSet<Value, 8> visited;
+
+  auto push = [&](Value v) {
+    if (v && visited.insert(v).second)
+      worklist.push_back(v);
+  };
+
+  while (!worklist.empty()) {
+    Value cur = worklist.pop_back_val();
+    if (auto arg = dyn_cast<BlockArgument>(cur)) {
+      Block *block = arg.getOwner();
+      Region *region = block->getParent();
+      if (block == &region->front()) {
+        if (auto func = dyn_cast<FunctionOpInterface>(region->getParentOp())) {
+          // Treat entry arguments of the analyzed root function as distinct
+          // buffers; callee arguments may alias at call sites.
+          if (func != rootFn && !isKernel(func))
+            return std::nullopt;
+          roots.insert(cur);
+          continue;
+        }
+        if (auto parts = dyn_cast<gpu::WarpSpecializePartitionsOp>(
+                region->getParentOp())) {
+          unsigned idx = arg.getArgNumber();
+          if (idx >= parts.getExplicitCaptures().size())
+            return std::nullopt;
+          push(parts.getExplicitCaptures()[idx]);
+          continue;
+        }
+        return std::nullopt;
+      }
+      // Trace CFG block argument through all incoming edges.
+      unsigned idx = arg.getArgNumber();
+      for (Block *pred : block->getPredecessors()) {
+        auto branch = dyn_cast<BranchOpInterface>(pred->getTerminator());
+        if (!branch)
+          return std::nullopt;
+        for (unsigned i = 0; i < branch->getNumSuccessors(); ++i) {
+          if (branch->getSuccessor(i) != block)
+            continue;
+          auto ops = branch.getSuccessorOperands(i);
+          if (idx >= ops.size() || ops.isOperandProduced(idx))
+            return std::nullopt;
+          push(ops[idx]);
+        }
+      }
+      continue;
+    }
+
+    Operation *def = cur.getDefiningOp();
+    if (!def)
+      return std::nullopt;
+    if (isa<gpu::GlobalScratchAllocOp>(def)) {
+      roots.insert(cur);
+      continue;
+    }
+    if (auto addptr = dyn_cast<AddPtrOp>(def)) {
+      push(addptr.getPtr());
+    } else if (auto splat = dyn_cast<SplatOp>(def)) {
+      push(splat.getSrc());
+    } else if (auto bcast = dyn_cast<BroadcastOp>(def)) {
+      push(bcast.getSrc());
+    } else if (auto expand = dyn_cast<ExpandDimsOp>(def)) {
+      push(expand.getSrc());
+    } else if (auto reshape = dyn_cast<ReshapeOp>(def)) {
+      push(reshape.getSrc());
+    } else if (auto trans = dyn_cast<TransOp>(def)) {
+      push(trans.getSrc());
+    } else if (auto join = dyn_cast<JoinOp>(def)) {
+      push(join.getLhs());
+      push(join.getRhs());
+    } else if (auto split = dyn_cast<SplitOp>(def)) {
+      push(split.getSrc());
+    } else if (auto bitcast = dyn_cast<BitcastOp>(def)) {
+      push(bitcast.getSrc());
+    } else if (auto cvt = dyn_cast<gpu::ConvertLayoutOp>(def)) {
+      push(cvt.getSrc());
+    } else if (auto mtd = dyn_cast<MakeTensorDescOp>(def)) {
+      push(mtd.getBase());
+    } else if (auto sel = dyn_cast<arith::SelectOp>(def)) {
+      push(sel.getTrueValue());
+      push(sel.getFalseValue());
+    } else if (def->getName().getStringRef() == "amdg.make_buffer_desc" ||
+               def->getName().getStringRef() ==
+                   "amdg.update_tensor_descriptor") {
+      if (def->getNumOperands() == 0)
+        return std::nullopt;
+      push(def->getOperand(0));
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (roots.empty())
+    return std::nullopt;
+  return roots;
+}
+
+bool mayAliasGlobalPtrs(
+    const std::optional<SmallPtrSet<Value, 4>> &readRoots,
+    const std::optional<SmallPtrSet<Value, 4>> &writeRoots) {
+  if (!readRoots || !writeRoots)
+    return true;
+  for (Value root : *readRoots)
+    if (writeRoots->contains(root))
+      return true;
+  return false;
+}
+
+} // namespace
+
+SmallVector<Demand>
+discoverReplicatedGlobalReadDemands(const MembarCFG<OpModel> &cfg) {
+  SmallVector<Demand> demands;
+  if (cfg.nodes.empty())
+    return demands;
+
+  FunctionOpInterface rootFn =
+      cfg.nodes.front().op->getParentOfType<FunctionOpInterface>();
+  DenseMap<Value, std::optional<SmallPtrSet<Value, 4>>> rootsCache;
+  auto cachedRoots =
+      [&](Value ptr) -> const std::optional<SmallPtrSet<Value, 4>> & {
+    auto [it, inserted] = rootsCache.try_emplace(ptr);
+    if (inserted)
+      it->second = getPointerRoots(ptr, rootFn);
+    return it->second;
+  };
+
+  // Precompute global write descriptors per CFG node.
+  SmallVector<std::optional<SmallVector<Value, 2>>> nodeWrites(
+      cfg.nodes.size(), SmallVector<Value, 2>{});
+  for (auto [id, node] : llvm::enumerate(cfg.nodes))
+    nodeWrites[id] = getGlobalWritePtrs(node.op);
+
+  for (unsigned source = 0; source < cfg.nodes.size(); ++source) {
+    Value readPtr = getWarpReplicatedGlobalReadPtr(cfg.nodes[source].op);
+    if (!readPtr)
+      continue;
+    const auto &readRoots = cachedRoots(readPtr);
+    walkEdges(
+        cfg, cfg.nodes[source], 0u,
+        [&](unsigned sink, unsigned, bool) -> std::optional<unsigned> {
+          const auto &writes = nodeWrites[sink];
+          bool aliases = !writes.has_value();
+          if (!aliases) {
+            for (Value writePtr : *writes) {
+              if (mayAliasGlobalPtrs(readRoots, cachedRoots(writePtr))) {
+                aliases = true;
+                break;
+              }
+            }
+          }
+          if (aliases) {
+            demands.push_back({source, sink, SyncKind::GlobalReadBarrier});
+            return std::nullopt;
+          }
+          return 0u;
+        },
+        bit(SyncKind::GlobalReadBarrier));
+  }
   coalesceDemands(demands);
   return demands;
 }

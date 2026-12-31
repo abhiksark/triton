@@ -72,6 +72,20 @@ placeRequired(FunctionOpInterface function, const MembarCFG<Facts> &cfg,
                                  ? gpu::BarrierScope::Warp
                                  : gpu::BarrierScope::CTA);
       break;
+    case SyncKind::GlobalReadBarrier: {
+      // Merge into an existing CTA-wide barrier at this site when possible.
+      auto tryUpgrade = [](Operation *candidate) {
+        auto barrier = dyn_cast_or_null<gpu::BarrierOp>(candidate);
+        if (!barrier || barrier.isWarp())
+          return false;
+        barrier.setAddrSpace(barrier.getAddrSpace() |
+                             gpu::AddrSpace::GlobalRead);
+        return true;
+      };
+      if (!tryUpgrade(before) && !tryUpgrade(before->getPrevNode()))
+        gpu::BarrierOp::create(builder, loc, gpu::AddrSpace::GlobalRead);
+      break;
+    }
     }
   }
   return std::move(cut->sites);
@@ -253,6 +267,13 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
           distribute(sink);
         else
           llvm::for_each(it->second, distribute);
+      }
+      if (mode != PlacementMode::TensorMemory) {
+        auto globalReadDemands = discoverReplicatedGlobalReadDemands(cfg);
+        if (!globalReadDemands.empty() &&
+            failed(placeRequired(function, cfg, globalReadDemands,
+                                 {SyncKind::GlobalReadBarrier})))
+          return failure();
       }
     }
   }

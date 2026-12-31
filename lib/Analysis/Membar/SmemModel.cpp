@@ -465,8 +465,12 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
   // The local-memory mask guarantees ordering of local memory accesses.
   bool cluster = mode == Mode::Cluster;
   if (auto barrier = dyn_cast<triton::gpu::BarrierOp>(op)) {
-    if (!cluster && barrier.hasLocal())
-      fixed.after = barrier.isWarp() ? warpBarrier : fullBarrier;
+    if (!cluster) {
+      if (barrier.hasLocal())
+        fixed.after |= barrier.isWarp() ? warpBarrier : fullBarrier;
+      if (!barrier.isWarp() && barrier.hasGlobalRead())
+        fixed.after |= bit(SyncKind::GlobalReadBarrier);
+    }
     return {};
   }
 

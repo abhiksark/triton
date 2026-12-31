@@ -72,6 +72,10 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
                               Allocation &allocation,
                               const MembarFilterFn &sharedFilter);
 
+// Order warp-replicated global reads before potentially aliasing global writes.
+SmallVector<Demand>
+discoverReplicatedGlobalReadDemands(const MembarCFG<OpModel> &cfg);
+
 SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg);
 
 } // namespace mlir::triton::membar
